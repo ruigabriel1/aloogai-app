@@ -1,13 +1,6 @@
 from rest_framework import serializers
 
-from apps.core.geo_compat import HAS_GIS
-
-if HAS_GIS:
-    from rest_framework_gis.serializers import GeoFeatureModelSerializer
-else:
-    # Fallback: usar ModelSerializer quando GIS não disponível
-    GeoFeatureModelSerializer = serializers.ModelSerializer
-
+from apps.core.geo_compat import coordenadas
 from apps.catalog.models import Avaliacao, Categoria, FotoItem, Item
 from apps.users.serializers import UsuarioResumoSerializer
 
@@ -53,46 +46,74 @@ class FotoItemSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'created_at']
 
+    def validate_item(self, item: Item) -> Item:
+        """Só o dono do item pode adicionar fotos a ele."""
+        if item.locador_id != self.context['request'].user.id:
+            raise serializers.ValidationError('Você só pode adicionar fotos aos seus itens.')
+        return item
 
-class ItemListSerializer(GeoFeatureModelSerializer):
+
+class CoordenadasMixin(serializers.Serializer):
+    """Expõe a localização como latitude/longitude, com ou sem PostGIS."""
+
+    latitude = serializers.SerializerMethodField()
+    longitude = serializers.SerializerMethodField()
+
+    def get_latitude(self, obj: Item) -> float | None:
+        return coordenadas(obj.localizacao)[0]
+
+    def get_longitude(self, obj: Item) -> float | None:
+        return coordenadas(obj.localizacao)[1]
+
+
+def url_foto_capa(obj: Item, request) -> str | None:
+    """URL absoluta da foto de capa (ou da primeira foto, se nenhuma for capa)."""
+    fotos = list(obj.fotos.all())  # usa o prefetch da view
+    foto = next((f for f in fotos if f.is_capa), None) or (fotos[0] if fotos else None)
+    if not foto or not foto.imagem:
+        return None
+    return request.build_absolute_uri(foto.imagem.url) if request else foto.imagem.url
+
+
+class ItemListSerializer(CoordenadasMixin, serializers.ModelSerializer):
     """
-    Serializer GeoJSON para listagem de itens no mapa.
+    Item resumido para o feed e o mapa.
 
-    Retorna itens no formato GeoJSON Feature conforme
-    especificado em gemini.md §3.2 (Saída: Item no Mapa).
-
-    Inclui dados resumidos do locador e foto de capa.
+    JSON comum (não GeoJSON), igual com e sem PostGIS, para o app ler um formato só.
     """
 
     locador = UsuarioResumoSerializer(read_only=True)
+    categoria_nome = serializers.CharField(source='categoria.nome', read_only=True)
+    categoria_icone = serializers.CharField(source='categoria.icone', read_only=True)
     foto_capa_url = serializers.SerializerMethodField()
     distancia_km = serializers.SerializerMethodField()
 
     class Meta:
         model = Item
-        geo_field = 'localizacao'
         fields = [
             'id',
             'titulo',
+            'descricao',
             'camada',
+            'status',
+            'aprovado_para_uso',
+            'categoria',
+            'categoria_nome',
+            'categoria_icone',
             'preco_diaria',
             'valor_caucao',
             'is_destacado',
             'avaliacao_media',
+            'total_avaliacoes',
             'foto_capa_url',
             'distancia_km',
+            'latitude',
+            'longitude',
             'locador',
         ]
 
     def get_foto_capa_url(self, obj: Item) -> str | None:
-        """Retorna URL da foto de capa do item."""
-        foto_capa = obj.fotos.filter(is_capa=True).first()
-        if foto_capa and foto_capa.imagem:
-            request = self.context.get('request')
-            if request:
-                return request.build_absolute_uri(foto_capa.imagem.url)
-            return foto_capa.imagem.url
-        return None
+        return url_foto_capa(obj, self.context.get('request'))
 
     def get_distancia_km(self, obj: Item) -> float | None:
         """
@@ -111,7 +132,7 @@ class ItemListSerializer(GeoFeatureModelSerializer):
         return None
 
 
-class ItemDetailSerializer(serializers.ModelSerializer):
+class ItemDetailSerializer(CoordenadasMixin, serializers.ModelSerializer):
     """
     Serializer detalhado para página do item.
 
@@ -121,6 +142,7 @@ class ItemDetailSerializer(serializers.ModelSerializer):
 
     locador = UsuarioResumoSerializer(read_only=True)
     fotos = FotoItemSerializer(many=True, read_only=True)
+    foto_capa_url = serializers.SerializerMethodField()
     categoria_nome = serializers.CharField(
         source='categoria.nome',
         read_only=True,
@@ -137,7 +159,9 @@ class ItemDetailSerializer(serializers.ModelSerializer):
             'status',
             'preco_diaria',
             'valor_caucao',
-            'localizacao',
+            'latitude',
+            'longitude',
+            'foto_capa_url',
             'endereco_texto',
             'requer_licenca',
             'aprovado_para_uso',
@@ -164,6 +188,9 @@ class ItemDetailSerializer(serializers.ModelSerializer):
             'updated_at',
         ]
 
+    def get_foto_capa_url(self, obj: Item) -> str | None:
+        return url_foto_capa(obj, self.context.get('request'))
+
 
 class ItemCreateUpdateSerializer(serializers.ModelSerializer):
     """
@@ -173,8 +200,13 @@ class ItemCreateUpdateSerializer(serializers.ModelSerializer):
     O locador é automaticamente vinculado ao usuário autenticado.
     """
 
-    latitude = serializers.FloatField(write_only=True, required=True)
-    longitude = serializers.FloatField(write_only=True, required=True)
+    latitude = serializers.FloatField(write_only=True, required=True, min_value=-90, max_value=90)
+    longitude = serializers.FloatField(write_only=True, required=True, min_value=-180, max_value=180)
+    # O dono controla a publicação: nasce ATIVO (itens PRO ainda dependem de aprovação do admin).
+    status = serializers.ChoiceField(
+        choices=[('RASCUNHO', 'Rascunho'), ('ATIVO', 'Ativo'), ('PAUSADO', 'Pausado')],
+        default='ATIVO',
+    )
 
     class Meta:
         model = Item
@@ -183,6 +215,7 @@ class ItemCreateUpdateSerializer(serializers.ModelSerializer):
             'titulo',
             'descricao',
             'categoria',
+            'status',
             'camada',
             'preco_diaria',
             'valor_caucao',
@@ -256,7 +289,8 @@ class AvaliacaoSerializer(serializers.ModelSerializer):
             'comentario',
             'created_at',
         ]
-        read_only_fields = ['id', 'avaliador', 'avaliador_nome', 'created_at']
+        # O item vem da própria locação: não dá para avaliar um item que não foi alugado.
+        read_only_fields = ['id', 'item', 'avaliador', 'avaliador_nome', 'created_at']
 
     def validate_nota(self, value: int) -> int:
         """Valida que a nota está entre 1 e 5."""
@@ -266,7 +300,21 @@ class AvaliacaoSerializer(serializers.ModelSerializer):
             )
         return value
 
+    def validate_locacao(self, locacao):
+        """Só o locatário avalia, e só depois que a locação foi concluída."""
+        usuario = self.context['request'].user
+        if locacao.locatario_id != usuario.id:
+            raise serializers.ValidationError('Só o locatário pode avaliar esta locação.')
+        if locacao.status != 'CONCLUIDO':
+            raise serializers.ValidationError('Só é possível avaliar locações concluídas.')
+        if Avaliacao.objects.filter(locacao=locacao).exists():
+            raise serializers.ValidationError('Esta locação já foi avaliada.')
+        return locacao
+
     def create(self, validated_data: dict) -> Avaliacao:
-        """Cria avaliação vinculada ao usuário autenticado."""
+        """Cria avaliação vinculada ao usuário autenticado e atualiza a média do item."""
         validated_data['avaliador'] = self.context['request'].user
-        return super().create(validated_data)
+        validated_data['item'] = validated_data['locacao'].item
+        avaliacao = super().create(validated_data)
+        avaliacao.item.recalcular_avaliacoes()
+        return avaliacao

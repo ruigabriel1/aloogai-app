@@ -40,19 +40,12 @@ class LocacaoCreateSerializer(serializers.ModelSerializer):
     O locatário é inferido do request (usuário autenticado).
     """
 
-    payment_method_id = serializers.CharField(
-        write_only=True,
-        required=True,
-        help_text="ID do método de pagamento Stripe (pm_xxx).",
-    )
-
     class Meta:
         model = Locacao
         fields = [
             "item",
             "data_inicio",
             "data_fim",
-            "payment_method_id",
         ]
 
     def validate(self, attrs: dict) -> dict:
@@ -70,6 +63,12 @@ class LocacaoCreateSerializer(serializers.ModelSerializer):
         erros_datas = LocacaoService.validar_datas(data_inicio, data_fim)
         if erros_datas:
             raise serializers.ValidationError({"datas": erros_datas})
+
+        # Só itens publicados e aprovados podem ser alugados
+        if not item.visivel_no_mapa:
+            raise serializers.ValidationError(
+                {"item": "Este item não está disponível para locação."}
+            )
 
         # Validar que locatário não é o próprio locador
         request = self.context.get("request")
@@ -108,7 +107,6 @@ class LocacaoCreateSerializer(serializers.ModelSerializer):
         fluxo de pagamento (implementação completa no PaymentsService).
         """
         # Remover campos não-modelo
-        validated_data.pop("payment_method_id", None)
         validated_data.pop("numero_diarias", None)
 
         # Definir locatário
@@ -136,6 +134,12 @@ class LocacaoListSerializer(serializers.ModelSerializer):
         source="get_status_display",
         read_only=True,
     )
+    locatario_nome = serializers.CharField(
+        source="locatario.get_full_name",
+        read_only=True,
+    )
+    item_foto_url = serializers.SerializerMethodField()
+    papel = serializers.SerializerMethodField()
 
     class Meta:
         model = Locacao
@@ -143,15 +147,30 @@ class LocacaoListSerializer(serializers.ModelSerializer):
             "id",
             "item",
             "item_titulo",
+            "item_foto_url",
             "locador_nome",
+            "locatario_nome",
+            "papel",
             "status",
             "status_display",
             "data_inicio",
             "data_fim",
+            "numero_diarias",
             "total_locatario",
             "created_at",
         ]
         read_only_fields = fields
+
+    def get_item_foto_url(self, obj: Locacao) -> str | None:
+        from apps.catalog.serializers import url_foto_capa
+
+        return url_foto_capa(obj.item, self.context.get("request"))
+
+    def get_papel(self, obj: Locacao) -> str:
+        """'locador' ou 'locatario', do ponto de vista de quem pediu a lista."""
+        request = self.context.get("request")
+        usuario_id = getattr(getattr(request, "user", None), "id", None)
+        return "locador" if obj.item.locador_id == usuario_id else "locatario"
 
 
 class LocacaoDetailSerializer(serializers.ModelSerializer):

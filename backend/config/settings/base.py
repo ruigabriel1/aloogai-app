@@ -67,6 +67,7 @@ THIRD_PARTY_APPS = [
     "rest_framework",
     "rest_framework_gis",
     "rest_framework_simplejwt",
+    "rest_framework_simplejwt.token_blacklist",
     "corsheaders",
     "django_filters",
     "django_fsm",
@@ -228,9 +229,9 @@ REST_FRAMEWORK = {
         "rest_framework.filters.SearchFilter",
         "rest_framework.filters.OrderingFilter",
     ),
+    # Só JSON: a API devolve latitude/longitude em JSON comum (igual com e sem PostGIS)
     "DEFAULT_RENDERER_CLASSES": (
         "rest_framework.renderers.JSONRenderer",
-        "rest_framework_gis.renderers.GeoJSONRenderer",
     ),
     "DEFAULT_THROTTLE_CLASSES": (
         "rest_framework.throttling.AnonRateThrottle",
@@ -316,6 +317,15 @@ CELERY_TASK_SOFT_TIME_LIMIT = 240  # 4 minutos (aviso antes do hard limit)
 CELERY_WORKER_PREFETCH_MULTIPLIER = 1
 CELERY_BROKER_CONNECTION_RETRY_ON_STARTUP = True
 
+# Tarefas periódicas (rodam no processo "celery beat")
+CELERY_BEAT_SCHEDULE = {
+    # Solicitações sem pagamento há mais de 24 h são canceladas e a autorização liberada
+    "expirar-solicitacoes-pendentes": {
+        "task": "rentals.expirar_solicitacoes_pendentes",
+        "schedule": 60 * 60,  # a cada hora
+    },
+}
+
 # ==============================================================================
 # Redis — Cache
 # ==============================================================================
@@ -354,6 +364,19 @@ AWS_S3_OBJECT_PARAMETERS = {
 STRIPE_SECRET_KEY = env("STRIPE_SECRET_KEY", default="")
 STRIPE_PUBLISHABLE_KEY = env("STRIPE_PUBLISHABLE_KEY", default="")
 STRIPE_WEBHOOK_SECRET = env("STRIPE_WEBHOOK_SECRET", default="")
+
+# ==============================================================================
+# Integrações gerais
+# ==============================================================================
+
+# Banco sem PostGIS (SQLite). Só o dev liga por padrão; lido por apps/core/geo_compat.py.
+USE_SQLITE = env.bool("USE_SQLITE", default=False)
+
+# URL para onde o Stripe devolve o usuário após o onboarding.
+FRONTEND_URL = env("FRONTEND_URL", default="http://localhost:8081")
+
+# Chave Fernet das mensagens do chat em repouso. Obrigatória em produção (ver prod.py).
+CHAT_ENCRYPTION_KEY = env("CHAT_ENCRYPTION_KEY", default="")
 
 # ==============================================================================
 # Regras de Negócio — Aloogaí (Invariantes do gemini.md)
